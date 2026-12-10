@@ -5,3 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+k8sm-core = { path = "../k8sm-core" }
+kube = { workspace = true }
+k8s-openapi = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+async-channel = { workspace = true }
+chrono = { workspace = true }
+serde_yaml = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+dirs = "6"
+
+[dev-dependencies]
+serde_json = { workspace = true }

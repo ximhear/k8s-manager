@@ -58,7 +58,7 @@ impl ListView {
 pub fn columns(kind: ResourceKind) -> &'static [&'static str] {
     match kind {
         ResourceKind::Namespaces => &["NAME", "STATUS", "AGE"],
-        ResourceKind::Pods => &["NAME", "READY", "STATUS", "RESTARTS", "AGE", "IP", "NODE"],
+        ResourceKind::Pods => &["NAME", "READY", "STATUS", "RESTARTS", "AGE", "IP", "NODE", "NOMINATED NODE", "READINESS GATES"],
         ResourceKind::Deployments => &["NAME", "READY", "UP-TO-DATE", "AVAILABLE", "AGE"],
         ResourceKind::Services => &["NAME", "TYPE", "CLUSTER-IP", "EXTERNAL-IP", "PORT(S)", "AGE"],
         ResourceKind::Events => &["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"],
