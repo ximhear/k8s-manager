@@ -4,5 +4,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "k8sm-app"
+path = "src/main.rs"
+
 [dependencies]
 gpui-kit = { workspace = true }
+k8sm-core = { path = "../k8sm-core" }
+k8sm-kube = { path = "../k8sm-kube" }
+kube = { workspace = true }
+tokio = { workspace = true }
+async-channel = { workspace = true }
+chrono = { workspace = true }
+dirs = "6"
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile = "3"

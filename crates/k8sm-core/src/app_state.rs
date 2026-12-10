@@ -338,11 +338,17 @@ impl AppState {
     }
 
     fn execute(&mut self, effects: &mut Vec<Effect>) {
-        let Some(sel) = self.selection.clone() else {
-            if let Some(p) = &mut self.pending {
-                p.message = Some("먼저 context를 선택하세요".into());
+        let start_screen = self.pending.as_ref().is_some_and(|p| p.origin == Origin::StartScreen);
+        let sel = match (self.selection.clone(), start_screen) {
+            (Some(s), _) => s,
+            // `kind create cluster` runs before any context exists.
+            (None, true) => Selection { context: String::new(), namespace: "default".into(), remote: false },
+            (None, false) => {
+                if let Some(p) = &mut self.pending {
+                    p.message = Some("먼저 context를 선택하세요".into());
+                }
+                return;
             }
-            return;
         };
         let busy = self.running.is_some();
         let Some(p) = self.pending.as_mut() else { return };
@@ -793,5 +799,20 @@ mod tests {
         let mut s = ready();
         s.handle(Event::EditPending("kind create cluster --name dev".into()));
         assert!(s.handle(Event::Execute).is_empty());
+    }
+
+    #[test]
+    fn kind_create_runs_without_any_context() {
+        let mut s = AppState::new();
+        s.handle(Event::Propose { command: build::kind_create("k8sm"), origin: Origin::StartScreen });
+        let fx = s.handle(Event::Execute);
+        let (_, argv) = run_argv(&fx).expect("kind create runs");
+        assert_eq!(argv[0], "kind");
+        assert!(fx.iter().any(|e| matches!(e, Effect::Run { streaming: true, .. })));
+        // A panel command still needs a context.
+        let mut s = AppState::new();
+        s.handle(Event::EditPending("kubectl get pods".into()));
+        assert!(s.handle(Event::Execute).is_empty());
+        assert!(s.pending.unwrap().message.unwrap().contains("context"));
     }
 }

@@ -355,6 +355,13 @@ impl SessionManager {
         }
     }
 
+    /// Kill one session without waiting (UI thread).
+    pub fn stop_now(&mut self, id: SessionId) {
+        if let Some(mut s) = self.sessions.remove(&id) {
+            kill_tree(&mut s.child);
+        }
+    }
+
     /// Synchronous variant for shutdown paths without an async context.
     pub fn stop_all_now(&mut self) {
         for (_, mut s) in self.sessions.drain() {

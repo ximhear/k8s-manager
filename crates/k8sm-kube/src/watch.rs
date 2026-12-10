@@ -98,7 +98,23 @@ fn ns_row(n: &Namespace, now: DateTime<Utc>) -> (ListRow, Option<DateTime<Utc>>)
     (printers::print_namespace(n, now), None)
 }
 
-/// Start watching `kind` in `namespace`. Abort the handle to stop it.
+/// Watch `kind` in `namespace` until the receiver goes away. Run it inside a
+/// task and abort the task to stop watching.
+pub async fn watch(client: Client, kind: ResourceKind, namespace: String, generation: u64, tx: Sender<Event>) {
+    match kind {
+        ResourceKind::Pods => run(Api::<Pod>::namespaced(client, &namespace), generation, tx, pod_row, false).await,
+        ResourceKind::Deployments => {
+            run(Api::<Deployment>::namespaced(client, &namespace), generation, tx, deploy_row, false).await
+        }
+        ResourceKind::Services => run(Api::<Service>::namespaced(client, &namespace), generation, tx, svc_row, false).await,
+        ResourceKind::Namespaces => run(Api::<Namespace>::all(client), generation, tx, ns_row, false).await,
+        ResourceKind::Events => {
+            run(Api::<KEvent>::namespaced(client, &namespace), generation, tx, printers::print_event, true).await
+        }
+    }
+}
+
+/// Start watching on the current tokio runtime. Abort the handle to stop it.
 pub fn spawn_watch(
     client: Client,
     kind: ResourceKind,
@@ -106,19 +122,7 @@ pub fn spawn_watch(
     generation: u64,
     tx: Sender<Event>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        match kind {
-            ResourceKind::Pods => run(Api::<Pod>::namespaced(client, &namespace), generation, tx, pod_row, false).await,
-            ResourceKind::Deployments => {
-                run(Api::<Deployment>::namespaced(client, &namespace), generation, tx, deploy_row, false).await
-            }
-            ResourceKind::Services => run(Api::<Service>::namespaced(client, &namespace), generation, tx, svc_row, false).await,
-            ResourceKind::Namespaces => run(Api::<Namespace>::all(client), generation, tx, ns_row, false).await,
-            ResourceKind::Events => {
-                run(Api::<KEvent>::namespaced(client, &namespace), generation, tx, printers::print_event, true).await
-            }
-        }
-    })
+    tokio::spawn(watch(client, kind, namespace, generation, tx))
 }
 
 pub async fn list_namespaces(client: Client) -> Result<Vec<String>, String> {
@@ -137,6 +141,7 @@ pub async fn pod_containers(client: Client, namespace: &str, pod: &str) -> Resul
 }
 
 /// Stream log lines (what `kubectl logs [-f] [-c] [--previous] --tail=N` shows).
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_logs(
     client: Client,
     namespace: &str,
