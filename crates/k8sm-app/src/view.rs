@@ -104,6 +104,8 @@ pub struct AppView {
     topo_tab: topology::TopoTab,
     /// When the structure screen last asked for a read (for the periodic refresh).
     topo_requested: Option<std::time::Instant>,
+    /// Box selected on the structure screen (its element id).
+    topo_selected: Option<String>,
     inputs: Inputs,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
@@ -212,6 +214,7 @@ impl AppView {
             toast: None,
             topo_tab: topology::TopoTab::Physical,
             topo_requested: None,
+            topo_selected: None,
             inputs,
             _subs: subs,
             _tasks: tasks,

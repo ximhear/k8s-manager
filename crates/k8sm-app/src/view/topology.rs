@@ -2,7 +2,8 @@
 //!
 //! Physical tab: Nodes (machines) and the Pods placed on each.
 //! Logical tab: per namespace, Deployment -> ReplicaSet -> Pod ownership and
-//! Service -> Pod selection. Clicking anything runs `kubectl describe` for it
+//! Service -> Pod selection, drawn as boxes joined by lines (layout in
+//! `k8sm_core::topology::graph`). Clicking a box runs `kubectl describe` for it
 //! (read-only) and shows the exact command, so the picture can be rebuilt
 //! from a terminal.
 
@@ -14,7 +15,8 @@ use gpui_kit::*;
 use gpui_kit::base::TestSupportExt;
 use k8sm_core::app_state::{Event, RunPurpose, TopologyStatus};
 use k8sm_core::command::Command;
-use k8sm_core::topology::{self, commands, NodeGroup, NodeInfo, PodInfo, Snapshot};
+use k8sm_core::topology::commands;
+use k8sm_core::topology::graph::{self, BoxKind, EdgeKind, Graph, Health};
 use std::time::{Duration, Instant};
 
 /// How often the open screen re-reads the cluster.
@@ -26,18 +28,11 @@ pub enum TopoTab {
     Logical,
 }
 
+/// A line to draw: start, end, kind, highlighted.
+type Line = ((f32, f32), (f32, f32), EdgeKind, bool);
+
 fn eid(s: String) -> ElementId {
     ElementId::Name(s.into())
-}
-
-fn status_color(status: &str, theme: &gpui_kit::component::Theme) -> Hsla {
-    match status {
-        "Running" => theme.success,
-        "Completed" | "Succeeded" => theme.muted_foreground,
-        "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating" => theme.warning,
-        s if s.starts_with("Init:") => theme.warning,
-        _ => theme.danger,
-    }
 }
 
 impl AppView {
@@ -59,270 +54,137 @@ impl AppView {
         }
     }
 
-    fn describe_topo(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        self.dispatch(Event::RunReadOnly { command, purpose: RunPurpose::Describe }, window, cx);
+    fn select_box(&mut self, id: String, command: Option<Command>, window: &mut Window, cx: &mut Context<Self>) {
+        self.topo_selected = Some(id);
+        match command {
+            Some(command) => self.dispatch(Event::RunReadOnly { command, purpose: RunPurpose::Describe }, window, cx),
+            None => {
+                self.state.detail = None;
+                cx.notify();
+            }
+        }
     }
 
-    /// A clickable line that runs `describe` for one object.
-    fn topo_item(&mut self, id: String, depth: usize, cmd: Command, cx: &mut Context<Self>) -> Stateful<Div> {
-        let theme = cx.theme().clone();
-        h_flex()
-            .id(eid(id))
-            .gap_2()
-            .pl(px(depth as f32 * 20.))
-            .rounded_sm()
-            .cursor_pointer()
-            .hover(move |s| s.bg(theme.accent))
-            .on_click(cx.listener(move |this, _, w, cx| this.describe_topo(cmd.clone(), w, cx)))
-    }
-
-    fn small_copy(&mut self, id: String, label: &str, cmd: Command, cx: &mut Context<Self>) -> Button {
+    fn copy_button(&mut self, id: String, cmd: &Command, cx: &mut Context<Self>) -> Button {
         let text = cmd.display();
         Button::new(eid(id))
-            .label(label.to_string())
+            .label("복사")
             .ghost()
             .compact()
             .xsmall()
             .on_click(cx.listener(move |this, _, _, cx| this.copy(text.clone(), cx)))
     }
 
-    fn pod_line(&mut self, ctx: &str, p: &PodInfo, depth: usize, show_ns: bool, show_node: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Boxes positioned absolutely over a canvas that draws the lines.
+    fn render_graph(&mut self, g: &Graph, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme().clone();
-        let cmd = commands::describe(ctx, Some(&p.namespace), "pod", &p.name);
-        let name = if show_ns { format!("{}/{}", p.namespace, p.name) } else { p.name.clone() };
-        let mut extra = vec![p.ready.clone()];
-        if show_node {
-            extra.push(match &p.node {
-                Some(n) => format!("node {n}"),
-                None => "node 없음".into(),
-            });
-        }
-        if let Some(ip) = &p.ip {
-            extra.push(ip.clone());
-        }
-        self.topo_item(format!("topo-pod-{}/{}", p.namespace, p.name), depth, cmd, cx)
-            .child(div().size(px(8.)).rounded_full().bg(status_color(&p.status, &theme)))
-            .child(div().text_color(theme.muted_foreground).child("Pod"))
-            .child(div().child(name))
-            .child(div().text_color(status_color(&p.status, &theme)).child(p.status.clone()))
-            .child(div().text_color(theme.muted_foreground).child(extra.join(" · ")))
-    }
-
-    // ---- physical ---------------------------------------------------------
-
-    fn node_card(&mut self, ctx: &str, scope: Option<&str>, g: &NodeGroup<'_>, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme().clone();
-        let unscheduled = g.name == topology::UNSCHEDULED;
-        let mut card = v_flex()
-            .w(px(380.))
-            .gap_1()
-            .p_2()
-            .border_1()
-            .rounded_md()
-            .border_color(if unscheduled { theme.warning } else { theme.border })
-            .text_sm();
-
-        let head = match g.node {
-            Some(n) => self.node_head(ctx, n, cx).into_any_element(),
-            None if unscheduled => v_flex()
-                .child(div().text_color(theme.warning).child(g.name.clone()))
-                .child(div().text_xs().text_color(theme.muted_foreground).child(
-                    "스케줄러가 아직 노드를 고르지 못한 Pod입니다. 클릭해 describe의 Events에서 이유(자원 부족, taint 등)를 보세요.",
-                ))
-                .into_any_element(),
-            None => v_flex()
-                .child(div().child(format!("Node {}", g.name)))
-                .child(div().text_xs().text_color(theme.muted_foreground).child("노드 정보를 읽지 못했습니다(권한 없음 또는 삭제됨)."))
-                .into_any_element(),
-        };
-        card = card.child(head);
-        if !unscheduled {
-            let cmd = commands::pods_on_node(ctx, scope, &g.name);
-            card = card.child(
-                h_flex()
-                    .gap_1()
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(format!("Pod {}개", g.pods.len())))
-                    .child(self.small_copy(format!("topo-nodecmd-{}", g.name), "이 노드의 Pod 명령 복사", cmd, cx)),
-            );
-        }
-        let mut pods = v_flex().font_family(MONO).text_xs();
-        for p in &g.pods {
-            pods = pods.child(self.pod_line(ctx, p, 0, scope.is_none(), false, cx).test_support());
-        }
-        card.child(pods)
-    }
-
-    fn node_head(&mut self, ctx: &str, n: &NodeInfo, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let cmd = commands::describe(ctx, None, "node", &n.name);
-        let roles = if n.roles.is_empty() { "worker".to_string() } else { n.roles.join(",") };
-        let mut line2 = vec![];
-        if let Some(ip) = &n.internal_ip {
-            line2.push(format!("IP {ip}"));
-        }
-        if !n.kubelet_version.is_empty() {
-            line2.push(n.kubelet_version.clone());
-        }
-        if let Some(z) = &n.zone {
-            line2.push(format!("zone {z}"));
-        }
-        if let Some(t) = &n.instance_type {
-            line2.push(t.clone());
-        }
-        let mut line3 = vec![];
-        if let Some(c) = &n.cpu {
-            line3.push(format!("CPU {c}"));
-        }
-        if let Some(m) = &n.memory {
-            line3.push(format!("메모리 {m}"));
-        }
-        if let Some(c) = &n.pod_cidr {
-            line3.push(format!("podCIDR {c}"));
-        }
-        v_flex()
-            .child(
-                self.topo_item(format!("topo-node-{}", n.name), 0, cmd, cx)
-                    .child(div().text_color(theme.muted_foreground).child("Node"))
-                    .child(div().child(n.name.clone()))
-                    .child(div().px_1().rounded_sm().bg(theme.muted).text_xs().child(roles))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if n.ready { theme.success } else { theme.danger })
-                            .child(if n.ready { "Ready" } else { "NotReady" }),
-                    )
-                    .when(n.unschedulable, |d| d.child(div().text_xs().text_color(theme.warning).child("SchedulingDisabled (cordon)")))
-                    .test_support(),
-            )
-            .when(!line2.is_empty(), |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(line2.join(" · "))))
-            .when(!line3.is_empty(), |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(line3.join(" · "))))
-    }
-
-    fn render_physical(&mut self, ctx: &str, scope: Option<&str>, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
-        let groups = topology::physical(snap);
-        let mut wrap = h_flex().flex_wrap().items_start().gap_2();
-        for g in &groups {
-            wrap = wrap.child(self.node_card(ctx, scope, g, cx));
-        }
-        let theme = cx.theme().clone();
-        v_flex()
-            .gap_2()
-            .when(groups.is_empty(), |d| d.child(div().text_sm().text_color(theme.muted_foreground).child("노드도 Pod도 없습니다.")))
-            .child(wrap)
-    }
-
-    // ---- logical ----------------------------------------------------------
-
-    fn render_logical(&mut self, ctx: &str, snap: &Snapshot, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme().clone();
-        let trees = topology::logical(snap);
-        let mut col = v_flex().gap_3();
-        if trees.is_empty() {
-            col = col.child(div().text_sm().text_color(theme.muted_foreground).child("워크로드가 없습니다."));
-        }
-        for t in &trees {
-            let ns = t.namespace.clone();
-            let mut sec = v_flex().gap_1().p_2().border_1().rounded_md().border_color(theme.border).font_family(MONO).text_xs();
-            sec = sec.child(
-                h_flex()
-                    .gap_2()
-                    .text_sm()
-                    .child(div().text_color(theme.muted_foreground).child("Namespace"))
-                    .child(div().child(ns.clone()))
-                    .child(self.small_copy(format!("topo-nscmd-{ns}"), "이 namespace 명령 복사", commands::workloads(ctx, Some(&ns)), cx)),
-            );
-
-            for d in &t.deployments {
-                let dep = d.deployment;
-                let ready_color = if dep.ready >= dep.desired { theme.success } else { theme.warning };
-                let sel_cmd = commands::pods_by_selector(ctx, &ns, &dep.selector);
-                sec = sec.child(
-                    self.topo_item(format!("topo-dep-{ns}/{}", dep.name), 0, commands::describe(ctx, Some(&ns), "deployment", &dep.name), cx)
-                        .child(div().text_color(theme.muted_foreground).child("Deployment"))
-                        .child(div().child(dep.name.clone()))
-                        .child(div().text_color(ready_color).child(format!("{}/{} ready", dep.ready, dep.desired)))
-                        .child(div().text_color(theme.muted_foreground).child(format!("selector {}", topology::selector_text(&dep.selector))))
-                        .child(self.small_copy(format!("topo-depcmd-{ns}/{}", dep.name), "selector로 Pod 찾기 복사", sel_cmd, cx))
-                        .test_support(),
-                );
-                for r in &d.replica_sets {
-                    let rs = r.rs;
-                    let rev = rs.revision.as_deref().map(|v| format!("rev {v} · ")).unwrap_or_default();
-                    sec = sec.child(
-                        self.topo_item(format!("topo-rs-{ns}/{}", rs.name), 1, commands::describe(ctx, Some(&ns), "replicaset", &rs.name), cx)
-                            .child(div().text_color(theme.muted_foreground).child("└ ReplicaSet"))
-                            .child(div().child(rs.name.clone()))
-                            .child(div().text_color(theme.muted_foreground).child(format!("{rev}{}/{} ready", rs.ready, rs.desired)))
-                            .test_support(),
-                    );
-                    for p in &r.pods {
-                        sec = sec.child(self.pod_line(ctx, p, 2, false, true, cx).test_support());
+        let selected = self.topo_selected.clone();
+        let sel_idx = selected.as_ref().and_then(|id| g.boxes.iter().position(|b| &b.id == id));
+        let edges: Vec<Line> = g
+            .edges
+            .iter()
+            .map(|e| {
+                let (a, b) = g.endpoints(e);
+                (a, b, e.kind, sel_idx.is_some_and(|i| e.from == i || e.to == i))
+            })
+            .collect();
+        let (owns, selects, hl) = (theme.muted_foreground, theme.info, theme.primary);
+        let lines = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let o = bounds.origin;
+                // Highlighted lines last so they stay on top.
+                let mut order: Vec<&_> = edges.iter().collect();
+                order.sort_by_key(|e| e.3);
+                for (a, b, kind, on) in order {
+                    let p1 = point(o.x + px(a.0), o.y + px(a.1));
+                    let p2 = point(o.x + px(b.0), o.y + px(b.1));
+                    let mid = o.x + px((a.0 + b.0) / 2.);
+                    let mut pb = PathBuilder::stroke(px(if *on { 2.2 } else { 1.2 }));
+                    if *kind == EdgeKind::Selects {
+                        pb = pb.dash_array(&[px(6.), px(4.)]);
+                    }
+                    pb.move_to(p1);
+                    pb.cubic_bezier_to(p2, point(mid, p1.y), point(mid, p2.y));
+                    let color = if *on {
+                        hl
+                    } else if *kind == EdgeKind::Selects {
+                        selects
+                    } else {
+                        owns
+                    };
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, color);
                     }
                 }
-                if d.old_replica_sets > 0 {
-                    sec = sec.child(div().pl(px(20.)).text_color(theme.muted_foreground).child(format!(
-                        "└ 이전 ReplicaSet {}개 (replicas 0, `kubectl rollout undo` 용으로 보관)",
-                        d.old_replica_sets
-                    )));
-                }
-            }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
 
-            for s in &t.services {
-                let svc = s.service;
-                let ep_cmd = commands::endpoints(ctx, &ns, &svc.name);
-                let note = if svc.selector.is_empty() {
-                    ("selector 없음: Endpoints를 직접 관리하는 Service".to_string(), theme.muted_foreground)
-                } else if s.pods.is_empty() {
-                    (format!("selector {} 와 맞는 Pod 없음: 트래픽이 갈 곳이 없습니다", topology::selector_text(&svc.selector)), theme.warning)
-                } else {
-                    (format!("selector {} → Pod {}개", topology::selector_text(&svc.selector), s.pods.len()), theme.muted_foreground)
-                };
-                sec = sec.child(
-                    self.topo_item(format!("topo-svc-{ns}/{}", svc.name), 0, commands::describe(ctx, Some(&ns), "service", &svc.name), cx)
-                        .child(div().text_color(theme.muted_foreground).child("Service"))
-                        .child(div().child(svc.name.clone()))
-                        .child(div().text_color(theme.muted_foreground).child(format!("{} {} {}", svc.type_, svc.cluster_ip, svc.ports)))
-                        .child(div().text_color(note.1).child(note.0))
-                        .child(self.small_copy(format!("topo-svccmd-{ns}/{}", svc.name), "endpoint 명령 복사", ep_cmd, cx))
-                        .test_support(),
-                );
-                for p in &s.pods {
-                    let p_cmd = commands::describe(ctx, Some(&ns), "pod", &p.name);
-                    sec = sec.child(
-                        self.topo_item(format!("topo-svcpod-{ns}/{}/{}", svc.name, p.name), 1, p_cmd, cx)
-                            .child(div().text_color(theme.muted_foreground).child("→ Pod"))
-                            .child(div().child(p.name.clone()))
-                            .child(div().text_color(theme.muted_foreground).child(p.ip.clone().unwrap_or_else(|| "IP 없음".into())))
-                            .test_support(),
-                    );
-                }
+        let mut root = div().relative().w(px(g.width + 24.)).h(px(g.height + 24.)).child(lines);
+        for (i, l) in g.labels.iter().enumerate() {
+            let mut row = h_flex().absolute().left(px(l.x)).top(px(l.y)).gap_2().text_sm().child(div().child(l.text.clone()));
+            if let Some(c) = &l.command {
+                row = row
+                    .child(div().font_family(MONO).text_xs().text_color(theme.muted_foreground).child(c.display()))
+                    .child(self.copy_button(format!("topo-label-copy-{i}"), c, cx));
             }
-
-            if !t.other_pods.is_empty() {
-                sec = sec.child(
-                    div()
-                        .pt_1()
-                        .text_color(theme.muted_foreground)
-                        .child("Deployment에 속하지 않은 Pod (DaemonSet, StatefulSet, Job, static Pod, 단독 Pod 등)"),
-                );
-                for p in &t.other_pods {
-                    let owner = p.owner.as_ref().map(|o| format!("소유자 {}/{}", o.kind, o.name)).unwrap_or_else(|| "소유자 없음".into());
-                    let line = self.pod_line(ctx, p, 0, false, true, cx);
-                    sec = sec.child(line.child(div().text_color(theme.muted_foreground).child(owner)).test_support());
-                }
-            }
-            col = col.child(sec);
+            root = root.child(row);
         }
-        col
+        for b in &g.boxes {
+            let color = match b.health {
+                Health::Good => theme.success,
+                Health::Warn => theme.warning,
+                Health::Bad => theme.danger,
+                Health::Neutral => theme.muted_foreground,
+            };
+            let is_sel = selected.as_deref() == Some(b.id.as_str());
+            let (id, describe) = (b.id.clone(), b.describe.clone());
+            root = root.child(
+                v_flex()
+                    .id(eid(b.id.clone()))
+                    .absolute()
+                    .left(px(b.x))
+                    .top(px(b.y))
+                    .w(px(b.w))
+                    .h(px(b.h))
+                    .px_2()
+                    .justify_center()
+                    .overflow_hidden()
+                    .rounded_md()
+                    .bg(if is_sel { theme.accent } else { theme.background })
+                    .border_1()
+                    .border_color(if is_sel { theme.primary } else { theme.border })
+                    .when(b.kind == BoxKind::Placeholder, |d| d.border_dashed())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.accent))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .text_xs()
+                            .child(div().size(px(8.)).flex_none().rounded_full().bg(color))
+                            .child(div().text_color(theme.muted_foreground).child(b.kind_label.clone()))
+                            .child(div().flex_1().min_w_0().truncate().text_color(color).child(b.detail.clone())),
+                    )
+                    .child(div().font_family(MONO).text_sm().truncate().child(b.name.clone()))
+                    .on_click(cx.listener(move |this, _, w, cx| this.select_box(id.clone(), describe.clone(), w, cx)))
+                    .test_support(),
+            );
+        }
+        root
     }
 
     // ---- screen -----------------------------------------------------------
 
-    fn render_topo_detail(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_topo_detail(&mut self, graph: Option<&Graph>, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme().clone();
         let running = self.state.running.as_ref().filter(|r| r.purpose == RunPurpose::Describe).map(|r| r.display.clone());
         let detail = self.state.detail.clone().filter(|d| d.purpose == RunPurpose::Describe);
-        if running.is_none() && detail.is_none() {
+        let selected = self.topo_selected.as_ref().and_then(|id| graph.and_then(|g| g.find(id))).cloned();
+        if running.is_none() && detail.is_none() && selected.is_none() {
             return None;
         }
         let mut col = v_flex()
@@ -336,13 +198,28 @@ impl AppView {
             .child(
                 h_flex()
                     .justify_between()
-                    .child(div().text_sm().child("describe 결과"))
+                    .child(div().text_sm().child(selected.as_ref().map(|b| format!("{} {}", b.kind_label, b.name)).unwrap_or_else(|| "describe 결과".into())))
                     .child(Button::new("topo-detail-close").label("닫기").ghost().compact().small().on_click(cx.listener(|this, _, _, cx| {
                         this.state.detail = None;
+                        this.topo_selected = None;
                         cx.notify();
                     }))),
-            )
-            .child(div().text_xs().text_color(theme.muted_foreground).child("앱이 실제로 실행한 명령 (터미널에서 그대로 실행 가능):"));
+            );
+        if let Some(b) = &selected {
+            if !b.related.is_empty() {
+                col = col.child(div().text_xs().text_color(theme.muted_foreground).child("관계를 터미널에서 확인하는 명령:"));
+                for (i, (label, c)) in b.related.iter().enumerate() {
+                    col = col.child(
+                        h_flex()
+                            .gap_1()
+                            .child(div().w(px(150.)).flex_none().text_xs().child(label.clone()))
+                            .child(div().flex_1().min_w_0().font_family(MONO).text_xs().bg(theme.muted).px_1().child(c.display()))
+                            .child(self.copy_button(format!("topo-rel-copy-{i}"), c, cx)),
+                    );
+                }
+            }
+        }
+        col = col.child(div().text_xs().text_color(theme.muted_foreground).child("describe: 앱이 실제로 실행한 명령 (터미널에서 그대로 실행 가능):"));
         if let Some(r) = running {
             col = col.child(div().font_family(MONO).text_xs().bg(theme.muted).px_1().child(r)).child(div().text_xs().child("실행 중…"));
         } else if let Some(d) = detail {
@@ -386,6 +263,7 @@ impl AppView {
                 .when(tab == t, |b| b.primary())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.topo_tab = t;
+                    this.topo_selected = None;
                     cx.notify();
                 }))
         };
@@ -432,8 +310,8 @@ impl AppView {
             .child(div().text_xs().text_color(status.1).child(status.0));
 
         let explain = match tab {
-            TopoTab::Physical => "물리 구조: 클러스터를 이루는 머신(Node)과, 스케줄러가 각 Pod를 어느 Node에 배치했는지 보여줍니다. kind에서는 Node가 Docker 컨테이너이고, NKS에서는 서버(VM)입니다. 항목을 누르면 kubectl describe 결과가 오른쪽에 나옵니다.",
-            TopoTab::Logical => "논리 구조: Deployment가 ReplicaSet을 만들고 ReplicaSet이 Pod를 만듭니다(ownerReferences). Service는 Pod를 소유하지 않고 label selector로 골라 트래픽을 보냅니다. 항목을 누르면 kubectl describe 결과가 오른쪽에 나옵니다.",
+            TopoTab::Physical => "물리 구조: 왼쪽은 클러스터를 이루는 머신(Node), 오른쪽은 스케줄러가 그 Node에 배치한 Pod입니다. kind에서는 Node가 Docker 컨테이너이고, NKS에서는 서버(VM)입니다. 박스를 누르면 kubectl describe 결과와 관련 명령이 오른쪽에 나옵니다.",
+            TopoTab::Logical => "논리 구조: 왼쪽부터 Deployment → ReplicaSet(또는 DaemonSet 같은 다른 컨트롤러) → Pod → Service 순서입니다. Deployment가 ReplicaSet을, ReplicaSet이 Pod를 만들고, Service는 Pod를 소유하지 않고 label selector로 골라 트래픽을 보냅니다. 박스를 누르면 kubectl describe 결과와 관련 명령이 오른쪽에 나옵니다.",
         };
         let mut left = v_flex()
             .flex_1()
@@ -459,12 +337,25 @@ impl AppView {
                 left = left.child(div().text_xs().text_color(theme.warning).child(w.clone()));
             }
         }
-        let body: AnyElement = match &topo.snapshot {
+        let graph = topo.snapshot.as_ref().map(|snap| match tab {
+            TopoTab::Physical => graph::physical_graph(snap, &ctx),
+            TopoTab::Logical => graph::logical_graph(snap, &ctx),
+        });
+        let legend = h_flex()
+            .gap_3()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(div().child(match tab {
+                TopoTab::Physical => "실선: Pod가 그 Node에서 실행 중 (spec.nodeName)",
+                TopoTab::Logical => "실선: 소유 (ownerReferences)",
+            }))
+            .when(tab == TopoTab::Logical, |d| d.child(div().text_color(theme.info).child("점선: Service가 label selector로 고른 Pod")))
+            .child(div().child("점 색: 초록 정상 · 노랑 대기/일부 · 빨강 문제"));
+        left = left.child(legend);
+        let body: AnyElement = match &graph {
             None => div().into_any_element(),
-            Some(snap) => match tab {
-                TopoTab::Physical => self.render_physical(&ctx, scope.as_deref(), snap, cx).into_any_element(),
-                TopoTab::Logical => self.render_logical(&ctx, snap, cx).into_any_element(),
-            },
+            Some(g) if g.boxes.is_empty() => div().text_sm().text_color(theme.muted_foreground).child("보여줄 리소스가 없습니다.").into_any_element(),
+            Some(g) => self.render_graph(g, cx).into_any_element(),
         };
         left = left.child(
             div()
@@ -474,7 +365,7 @@ impl AppView {
                 .when(matches!(topo.status, TopologyStatus::Failed(_)), |d| d.opacity(0.5))
                 .child(body),
         );
-        let detail = self.render_topo_detail(cx);
+        let detail = self.render_topo_detail(graph.as_ref(), cx);
         h_flex()
             .size_full()
             .items_start()

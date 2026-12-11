@@ -13,6 +13,8 @@
 use crate::command::Command;
 use std::collections::BTreeMap;
 
+pub mod graph;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NodeInfo {
     pub name: String,
@@ -363,54 +365,8 @@ pub mod commands {
 
 #[cfg(test)]
 mod tests {
+    use super::tests_support::*;
     use super::*;
-
-    fn labels(kv: &[(&str, &str)]) -> BTreeMap<String, String> {
-        kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
-    }
-
-    fn pod(ns: &str, name: &str, node: Option<&str>, owner: Option<(&str, &str)>, l: &[(&str, &str)]) -> PodInfo {
-        PodInfo {
-            namespace: ns.into(),
-            name: name.into(),
-            node: node.map(String::from),
-            status: "Running".into(),
-            ready: "1/1".into(),
-            ip: None,
-            labels: labels(l),
-            owner: owner.map(|(k, n)| OwnerRef { kind: k.into(), name: n.into() }),
-        }
-    }
-
-    fn sample() -> Snapshot {
-        Snapshot {
-            namespace: None,
-            nodes: vec![
-                NodeInfo { name: "w2".into(), ready: true, ..Default::default() },
-                NodeInfo { name: "cp".into(), roles: vec!["control-plane".into()], ready: true, ..Default::default() },
-                NodeInfo { name: "w1".into(), ready: true, ..Default::default() },
-            ],
-            pods: vec![
-                pod("demo", "web-new-a", Some("w1"), Some(("ReplicaSet", "web-new")), &[("app", "web")]),
-                pod("demo", "web-new-b", Some("w2"), Some(("ReplicaSet", "web-new")), &[("app", "web")]),
-                pod("demo", "web-old-a", Some("w2"), Some(("ReplicaSet", "web-old")), &[("app", "web")]),
-                pod("demo", "pending-1", None, None, &[]),
-                pod("demo", "on-gone-node", Some("w9"), None, &[]),
-                pod("kube-system", "kube-proxy-x", Some("cp"), Some(("DaemonSet", "kube-proxy")), &[("k8s-app", "kube-proxy")]),
-            ],
-            replica_sets: vec![
-                ReplicaSetInfo { namespace: "demo".into(), name: "web-old".into(), owner: Some(OwnerRef { kind: "Deployment".into(), name: "web".into() }), desired: 0, ready: 1, revision: Some("1".into()) },
-                ReplicaSetInfo { namespace: "demo".into(), name: "web-new".into(), owner: Some(OwnerRef { kind: "Deployment".into(), name: "web".into() }), desired: 2, ready: 2, revision: Some("2".into()) },
-                ReplicaSetInfo { namespace: "demo".into(), name: "web-older".into(), owner: Some(OwnerRef { kind: "Deployment".into(), name: "web".into() }), desired: 0, ready: 0, revision: Some("0".into()) },
-            ],
-            deployments: vec![DeploymentInfo { namespace: "demo".into(), name: "web".into(), desired: 2, ready: 2, selector: labels(&[("app", "web")]) }],
-            services: vec![
-                ServiceInfo { namespace: "demo".into(), name: "web".into(), type_: "ClusterIP".into(), cluster_ip: "10.96.0.10".into(), ports: "80/TCP".into(), selector: labels(&[("app", "web")]) },
-                ServiceInfo { namespace: "demo".into(), name: "manual".into(), type_: "ClusterIP".into(), cluster_ip: "10.96.0.11".into(), ports: "80/TCP".into(), selector: BTreeMap::new() },
-            ],
-            warnings: vec![],
-        }
-    }
 
     #[test]
     fn physical_groups_by_node_control_plane_first() {
@@ -496,4 +452,57 @@ mod tests {
             assert!(!a.changed(), "{}", c.display());
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    pub fn labels(kv: &[(&str, &str)]) -> BTreeMap<String, String> {
+        kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    pub fn pod(ns: &str, name: &str, node: Option<&str>, owner: Option<(&str, &str)>, l: &[(&str, &str)]) -> PodInfo {
+        PodInfo {
+            namespace: ns.into(),
+            name: name.into(),
+            node: node.map(String::from),
+            status: "Running".into(),
+            ready: "1/1".into(),
+            ip: None,
+            labels: labels(l),
+            owner: owner.map(|(k, n)| OwnerRef { kind: k.into(), name: n.into() }),
+        }
+    }
+
+    pub fn sample() -> Snapshot {
+        Snapshot {
+            namespace: None,
+            nodes: vec![
+                NodeInfo { name: "w2".into(), ready: true, ..Default::default() },
+                NodeInfo { name: "cp".into(), roles: vec!["control-plane".into()], ready: true, ..Default::default() },
+                NodeInfo { name: "w1".into(), ready: true, ..Default::default() },
+            ],
+            pods: vec![
+                pod("demo", "web-new-a", Some("w1"), Some(("ReplicaSet", "web-new")), &[("app", "web")]),
+                pod("demo", "web-new-b", Some("w2"), Some(("ReplicaSet", "web-new")), &[("app", "web")]),
+                pod("demo", "web-old-a", Some("w2"), Some(("ReplicaSet", "web-old")), &[("app", "web")]),
+                pod("demo", "pending-1", None, None, &[]),
+                pod("demo", "on-gone-node", Some("w9"), None, &[]),
+                pod("kube-system", "kube-proxy-x", Some("cp"), Some(("DaemonSet", "kube-proxy")), &[("k8s-app", "kube-proxy")]),
+            ],
+            replica_sets: vec![
+                ReplicaSetInfo { namespace: "demo".into(), name: "web-old".into(), owner: Some(OwnerRef { kind: "Deployment".into(), name: "web".into() }), desired: 0, ready: 1, revision: Some("1".into()) },
+                ReplicaSetInfo { namespace: "demo".into(), name: "web-new".into(), owner: Some(OwnerRef { kind: "Deployment".into(), name: "web".into() }), desired: 2, ready: 2, revision: Some("2".into()) },
+                ReplicaSetInfo { namespace: "demo".into(), name: "web-older".into(), owner: Some(OwnerRef { kind: "Deployment".into(), name: "web".into() }), desired: 0, ready: 0, revision: Some("0".into()) },
+            ],
+            deployments: vec![DeploymentInfo { namespace: "demo".into(), name: "web".into(), desired: 2, ready: 2, selector: labels(&[("app", "web")]) }],
+            services: vec![
+                ServiceInfo { namespace: "demo".into(), name: "web".into(), type_: "ClusterIP".into(), cluster_ip: "10.96.0.10".into(), ports: "80/TCP".into(), selector: labels(&[("app", "web")]) },
+                ServiceInfo { namespace: "demo".into(), name: "manual".into(), type_: "ClusterIP".into(), cluster_ip: "10.96.0.11".into(), ports: "80/TCP".into(), selector: BTreeMap::new() },
+            ],
+            warnings: vec![],
+        }
+    }
+
 }

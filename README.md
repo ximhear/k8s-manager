@@ -35,12 +35,12 @@ Naver Cloud NKS 같은 원격 클러스터도 kubeconfig에 context가 있으면
 
 ### 클러스터 구조
 
-왼쪽 **클러스터 구조**에서 클러스터 전체를 두 가지로 봅니다. 5초마다 다시 읽고, 전체 namespace / 선택한 namespace 범위를 고를 수 있습니다.
+왼쪽 **클러스터 구조**에서 클러스터 전체를 박스와 선으로 그린 그림으로 봅니다. 5초마다 다시 읽고, 전체 namespace / 선택한 namespace 범위를 고를 수 있습니다.
 
-- **물리**: Node(머신)마다 카드 하나. 역할(control-plane/worker), Ready, IP, kubelet 버전, zone·인스턴스 타입(NKS), CPU·메모리, 그 Node에 배치된 Pod. 아직 배치되지 않은 Pod는 따로 모입니다. 같은 정보: `kubectl get nodes -o wide`, `kubectl get pods -A -o wide`
-- **논리**: namespace마다 Deployment → ReplicaSet → Pod(ownerReferences)와 Service → Pod(label selector). selector에 맞는 Pod가 없는 Service는 경고로 표시합니다. 같은 정보: `kubectl get deployments,replicasets,pods,services -o wide`
+- **물리**: 왼쪽에 Node(머신), 오른쪽에 Pod. 선은 "이 Pod가 이 Node에서 실행 중"(`spec.nodeName`). 아직 배치되지 않은 Pod는 "스케줄 대기" 박스에 이어집니다. 같은 정보: `kubectl get nodes -o wide`, `kubectl get pods -A -o wide`
+- **논리**: namespace마다 Deployment → ReplicaSet(또는 DaemonSet 같은 컨트롤러) → Pod → Service 열. 실선은 소유(ownerReferences), 점선은 Service가 label selector로 고른 Pod입니다. 같은 정보: `kubectl get deployments,replicasets,pods,services -o wide`
 
-항목을 누르면 `kubectl describe` 를 바로 실행해(읽기 전용) 오른쪽에 명령과 결과를 보여 줍니다. 노드별 Pod(`--field-selector spec.nodeName=…`), selector로 Pod 찾기(`-l app=web`), Service endpoint 명령은 복사 버튼으로 가져갈 수 있습니다.
+박스 점 색은 상태(초록 정상, 노랑 대기/일부, 빨강 문제)입니다. 박스를 누르면 그 박스에 이어진 선이 강조되고, `kubectl describe` 를 바로 실행해(읽기 전용) 오른쪽에 결과를 보여 줍니다. 그 아래에는 관계를 터미널에서 확인하는 명령(노드별 Pod `--field-selector spec.nodeName=…`, selector로 Pod 찾기 `-l app=web`, 소유자 `jsonpath={.metadata.ownerReferences…}`, `rollout history`, EndpointSlice)이 복사 버튼과 함께 나옵니다.
 
 ## 안전 규칙 (요약)
 

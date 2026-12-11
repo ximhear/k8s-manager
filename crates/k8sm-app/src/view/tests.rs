@@ -240,6 +240,16 @@ fn structure_screen_reads_cluster_and_describes_on_click(cx: &mut TestAppContext
     })
     .unwrap();
     assert_eq!(run_argv(&take_effects(&view, cx)).as_deref(), Some("kubectl --context kind-dev describe node kind-control-plane"));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // The side panel lists the node's related command (pods on this node).
+        window.click("topo-rel-copy-0", cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        assert_eq!(clip, "kubectl --context kind-dev get pods -A -o wide --field-selector spec.nodeName=kind-control-plane");
+    });
 
     // Logical tab, then scope to the selected namespace: a new read for that namespace.
     cx.update_window(handle.into(), |_, window, cx| {
