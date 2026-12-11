@@ -258,6 +258,21 @@ impl Backend {
             }
             Effect::StopSession { id } => self.sessions.stop_now(id),
             Effect::StopAllSessions => self.sessions.stop_all_now(),
+            Effect::LoadTopology { generation, context, namespace } => {
+                let (kc, clients, tx) = (self.kubeconfig.clone(), self.clients.clone(), self.tx.clone());
+                self.rt.spawn(async move {
+                    let job = tokio::spawn(async move {
+                        let c = Self::client(kc, clients, context).await?;
+                        k8sm_kube::topology::load(c, namespace.as_deref()).await
+                    });
+                    let result = match tokio::time::timeout(CONNECT_TIMEOUT, job).await {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => Err(format!("구조 읽기 작업이 비정상 종료했습니다: {}", panic_text(e))),
+                        Err(_) => Err("클러스터 구조를 20초 안에 읽지 못했습니다".to_string()),
+                    };
+                    Self::send(&tx, Msg::Core(Event::TopologyLoaded { generation, result }));
+                });
+            }
             Effect::AppendHistory(record) => {
                 if let Err(e) = self.history.append(&record) {
                     eprintln!("history: {e}");

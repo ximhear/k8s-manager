@@ -11,6 +11,7 @@ use crate::manifest::{interpret_diff, DiffResult};
 use crate::policy::{self, Class, ExecMode, Origin, Selection};
 use crate::runner::RunOutcome;
 use crate::shell;
+use crate::topology::Snapshot;
 use std::time::Duration;
 
 /// Watch errors in a row before the list is marked as failed.
@@ -128,6 +129,47 @@ pub struct ShortCopy {
     pub warning: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopologyStatus {
+    /// Nothing read yet for the current context and scope.
+    Loading,
+    Ready,
+    /// The last read failed; `snapshot` (if any) is the last good one.
+    Failed(String),
+}
+
+/// State of the cluster structure screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopologyView {
+    /// Read every namespace (true) or only the selected one.
+    pub all_namespaces: bool,
+    pub status: TopologyStatus,
+    pub snapshot: Option<Snapshot>,
+    pub last_ok: Option<chrono::DateTime<chrono::Utc>>,
+    /// Bumped when the context or scope changes; older results are dropped.
+    pub generation: u64,
+    in_flight: Option<u64>,
+}
+
+impl TopologyView {
+    fn new() -> Self {
+        Self { all_namespaces: true, status: TopologyStatus::Loading, snapshot: None, last_ok: None, generation: 0, in_flight: None }
+    }
+
+    /// The namespace to read, None for all.
+    pub fn scope<'a>(&self, selected: &'a str) -> Option<&'a str> {
+        (!self.all_namespaces).then_some(selected)
+    }
+
+    fn reset(&mut self) {
+        self.generation += 1;
+        self.status = TopologyStatus::Loading;
+        self.snapshot = None;
+        self.last_ok = None;
+        self.in_flight = None;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// Kubeconfig was read. `terminal` is (current-context, its namespace).
@@ -157,6 +199,10 @@ pub enum Event {
     SessionFailed { message: String },
     SessionEnded { id: u64 },
     StopSession(u64),
+    /// Read the cluster structure (screen opened, 새로고침, or the periodic refresh).
+    RefreshTopology,
+    SetTopologyScope { all_namespaces: bool },
+    TopologyLoaded { generation: u64, result: Result<Snapshot, String> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -169,6 +215,9 @@ pub enum Effect {
     StopSession { id: u64 },
     StopAllSessions,
     AppendHistory(Record),
+    /// Read nodes, pods, replicasets, deployments and services once.
+    /// `namespace` None means all namespaces.
+    LoadTopology { generation: u64, context: String, namespace: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -187,6 +236,7 @@ pub struct AppState {
     pub detail: Option<Detail>,
     pub sessions: Vec<SessionView>,
     pub notice: Option<String>,
+    pub topology: TopologyView,
     next_run_id: u64,
     /// argv, edited flag and context of the panel run in flight (for history).
     in_flight: Option<(Vec<String>, bool, String, String)>,
@@ -215,6 +265,7 @@ impl AppState {
             detail: None,
             sessions: vec![],
             notice: None,
+            topology: TopologyView::new(),
             next_run_id: 0,
             in_flight: None,
         }
@@ -310,6 +361,7 @@ impl AppState {
         }
         self.pending = None;
         self.namespaces.clear();
+        self.topology.reset();
         self.selection = Some(Selection {
             context: info.name.clone(),
             namespace: info.default_namespace.clone().unwrap_or_else(|| "default".into()),
@@ -438,6 +490,9 @@ impl AppState {
                     if s.namespace != ns {
                         s.namespace = ns;
                         self.pending = None;
+                        if !self.topology.all_namespaces {
+                            self.topology.reset();
+                        }
                         self.restart_watch(&mut effects);
                     }
                 }
@@ -572,6 +627,40 @@ impl AppState {
                 self.sessions.retain(|s| s.id != id);
                 effects.push(Effect::StopSession { id });
             }
+            Event::RefreshTopology => {
+                let Some(sel) = &self.selection else { return effects };
+                let t = &mut self.topology;
+                if t.in_flight == Some(t.generation) {
+                    return effects;
+                }
+                t.in_flight = Some(t.generation);
+                effects.push(Effect::LoadTopology {
+                    generation: t.generation,
+                    context: sel.context.clone(),
+                    namespace: t.scope(&sel.namespace).map(String::from),
+                });
+            }
+            Event::SetTopologyScope { all_namespaces } => {
+                if self.topology.all_namespaces != all_namespaces {
+                    self.topology.all_namespaces = all_namespaces;
+                    self.topology.reset();
+                    return self.handle(Event::RefreshTopology);
+                }
+            }
+            Event::TopologyLoaded { generation, result } => {
+                let t = &mut self.topology;
+                if generation == t.generation {
+                    t.in_flight = None;
+                    match result {
+                        Ok(snap) => {
+                            t.snapshot = Some(snap);
+                            t.status = TopologyStatus::Ready;
+                            t.last_ok = Some(chrono::Utc::now());
+                        }
+                        Err(e) => t.status = TopologyStatus::Failed(e),
+                    }
+                }
+            }
         }
         effects
     }
@@ -618,6 +707,39 @@ mod tests {
             Effect::Run { run_id, argv, .. } => Some((*run_id, argv.clone())),
             _ => None,
         })
+    }
+
+    fn load_topology(fx: &[Effect]) -> Option<(u64, Option<String>)> {
+        fx.iter().find_map(|e| match e {
+            Effect::LoadTopology { generation, namespace, .. } => Some((*generation, namespace.clone())),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn topology_loads_once_at_a_time_and_drops_stale_results() {
+        let mut s = ready();
+        let (g, ns) = load_topology(&s.handle(Event::RefreshTopology)).unwrap();
+        assert_eq!(ns, None, "all namespaces by default");
+        assert!(s.handle(Event::RefreshTopology).is_empty(), "one read in flight");
+        s.handle(Event::TopologyLoaded { generation: g, result: Ok(Snapshot::default()) });
+        assert_eq!(s.topology.status, TopologyStatus::Ready);
+        assert!(s.topology.snapshot.is_some());
+
+        // Scope change restarts with the selected namespace and drops the old read.
+        let (g2, ns) = load_topology(&s.handle(Event::SetTopologyScope { all_namespaces: false })).unwrap();
+        assert_eq!(ns.as_deref(), Some("demo"));
+        assert!(s.topology.snapshot.is_none());
+        s.handle(Event::TopologyLoaded { generation: g, result: Ok(Snapshot::default()) });
+        assert!(s.topology.snapshot.is_none(), "stale result ignored");
+
+        // A failure keeps nothing new but reports the error; context switch resets.
+        s.handle(Event::TopologyLoaded { generation: g2, result: Err("boom".into()) });
+        assert_eq!(s.topology.status, TopologyStatus::Failed("boom".into()));
+        s.handle(Event::SelectContext("nks-prod".into()));
+        assert_eq!(s.topology.status, TopologyStatus::Loading);
+        let (g3, _) = load_topology(&s.handle(Event::RefreshTopology)).unwrap();
+        assert!(g3 > g2);
     }
 
     #[test]

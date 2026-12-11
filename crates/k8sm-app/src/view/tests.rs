@@ -199,3 +199,57 @@ fn yaml_detail_opens_editor_then_diff_and_apply(cx: &mut TestAppContext) {
     let diff = run_argv(&take_effects(&view, cx)).unwrap();
     assert_eq!(diff, format!("kubectl --context kind-dev diff -f {}", path.display()));
 }
+
+#[gpui_kit::test]
+fn structure_screen_reads_cluster_and_describes_on_click(cx: &mut TestAppContext) {
+    use k8sm_core::topology::{NodeInfo, PodInfo, Snapshot};
+    let (handle, view, _d) = open(cx, vec![ctx("kind-dev", true)]);
+    take_effects(&view, cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-topology", cx);
+    })
+    .unwrap();
+    let generation = take_effects(&view, cx)
+        .iter()
+        .find_map(|e| match e {
+            Effect::LoadTopology { generation, context, namespace } => {
+                assert_eq!(context, "kind-dev");
+                assert_eq!(namespace, &None);
+                Some(*generation)
+            }
+            _ => None,
+        })
+        .expect("opening the screen reads the cluster");
+    let snap = Snapshot {
+        nodes: vec![NodeInfo { name: "kind-control-plane".into(), roles: vec!["control-plane".into()], ready: true, ..Default::default() }],
+        pods: vec![PodInfo {
+            namespace: "demo".into(),
+            name: "web-1".into(),
+            node: Some("kind-control-plane".into()),
+            status: "Running".into(),
+            ready: "1/1".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.dispatch(Event::TopologyLoaded { generation, result: Ok(snap) }, window, cx));
+        window.render_frame(cx);
+        window.click(gpui_kit::ElementId::Name("topo-node-kind-control-plane".into()), cx);
+    })
+    .unwrap();
+    assert_eq!(run_argv(&take_effects(&view, cx)).as_deref(), Some("kubectl --context kind-dev describe node kind-control-plane"));
+
+    // Logical tab, then scope to the selected namespace: a new read for that namespace.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("topo-tab-logical", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(gpui_kit::ElementId::Name("topo-pod-demo/web-1".into())).is_some());
+        window.click("topo-scope-ns", cx);
+    })
+    .unwrap();
+    let fx = take_effects(&view, cx);
+    assert!(fx.iter().any(|e| matches!(e, Effect::LoadTopology { namespace: Some(n), .. } if n == "default")), "{fx:?}");
+}

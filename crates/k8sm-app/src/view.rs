@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Duration;
 
-const MONO: &str = if cfg!(target_os = "macos") { "Menlo" } else { "DejaVu Sans Mono" };
+pub(crate) const MONO: &str = if cfg!(target_os = "macos") { "Menlo" } else { "DejaVu Sans Mono" };
 const LOG_LINES: usize = 2000;
 const LOG_TAIL: i64 = 200;
 
@@ -32,6 +32,7 @@ pub enum Screen {
     Sessions,
     Start,
     Editor,
+    Topology,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +101,9 @@ pub struct AppView {
     env_checks: Option<Vec<EnvCheck>>,
     history: Vec<Record>,
     toast: Option<String>,
+    topo_tab: topology::TopoTab,
+    /// When the structure screen last asked for a read (for the periodic refresh).
+    topo_requested: Option<std::time::Instant>,
     inputs: Inputs,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
@@ -206,6 +210,8 @@ impl AppView {
             env_checks: None,
             history: vec![],
             toast: None,
+            topo_tab: topology::TopoTab::Physical,
+            topo_requested: None,
             inputs,
             _subs: subs,
             _tasks: tasks,
@@ -229,6 +235,12 @@ impl AppView {
         }
         if self.state.selected_row != row_before || self.state.target() != ctx_before {
             self.close_logs();
+        }
+        // Context or scope changed while the structure screen is open: read again now.
+        if self.screen == Screen::Topology && self.state.topology.status == k8sm_core::app_state::TopologyStatus::Loading {
+            for fx in self.state.handle(Event::RefreshTopology) {
+                self.backend.perform(fx);
+            }
         }
         self.sync_inputs(window, cx);
         cx.notify();
@@ -281,6 +293,7 @@ impl AppView {
         if self.screen == Screen::Sessions {
             cx.notify();
         }
+        self.tick_topology(window, cx);
     }
 
     fn reload_kubeconfig(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -551,6 +564,14 @@ impl AppView {
         let sessions = self.state.sessions.len();
         col.child(div().h(px(8.)))
             .child(div().text_xs().text_color(theme.muted_foreground).child("도구"))
+            .child(
+                Button::new("nav-topology")
+                    .label("클러스터 구조")
+                    .compact()
+                    .when(self.screen == Screen::Topology, |b| b.primary())
+                    .when(self.screen != Screen::Topology, |b| b.ghost())
+                    .on_click(cx.listener(|this, _, w, cx| this.open_topology(w, cx))),
+            )
             .child(
                 Button::new("nav-history")
                     .label("히스토리")
@@ -1346,6 +1367,7 @@ impl Render for AppView {
             Screen::Sessions => self.render_sessions(cx),
             Screen::Start => self.render_start(cx),
             Screen::Editor => self.render_editor(cx),
+            Screen::Topology => self.render_topology(cx),
         };
         v_flex()
             .size_full()
@@ -1363,6 +1385,8 @@ impl Render for AppView {
             .child(self.render_panel(cx))
     }
 }
+
+mod topology;
 
 #[cfg(test)]
 mod tests;

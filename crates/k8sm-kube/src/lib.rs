@@ -4,6 +4,7 @@
 pub mod duration;
 pub mod kubeconfig;
 pub mod printers;
+pub mod topology;
 pub mod watch;
 
 pub use kubeconfig::{KubeconfigInfo, load_kubeconfig, resolve_kubeconfig_path};

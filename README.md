@@ -28,10 +28,19 @@ Naver Cloud NKS 같은 원격 클러스터도 kubeconfig에 context가 있으면
 | 영역 | 내용 |
 | --- | --- |
 | 위쪽 | context / namespace 선택, 터미널 기준 표시(앱 선택과 다르면 경고와 맞추는 명령), 원격 클러스터 경고 |
-| 왼쪽 | 리소스(Namespaces, Pods, Deployments, Services, Events), 히스토리, 세션, YAML 편집기, 시작 / 환경 |
+| 왼쪽 | 리소스(Namespaces, Pods, Deployments, Services, Events), 클러스터 구조, 히스토리, 세션, YAML 편집기, 시작 / 환경 |
 | 가운데 | 목록. 위에 `이 목록과 같은 결과를 터미널에서 보려면:` 과 kubectl 명령(완전한 형태 / 짧은 형태 복사) |
 | 오른쪽 | 선택한 리소스의 describe, YAML, 로그, 삭제, scale, rollout, expose, port-forward |
 | 아래 | 명령 패널: 실행 예정 명령(직접 고칠 수 있음), 실행 / 지우기, 원격 확인 입력, 실행 중 표시와 취소, 결과 |
+
+### 클러스터 구조
+
+왼쪽 **클러스터 구조**에서 클러스터 전체를 두 가지로 봅니다. 5초마다 다시 읽고, 전체 namespace / 선택한 namespace 범위를 고를 수 있습니다.
+
+- **물리**: Node(머신)마다 카드 하나. 역할(control-plane/worker), Ready, IP, kubelet 버전, zone·인스턴스 타입(NKS), CPU·메모리, 그 Node에 배치된 Pod. 아직 배치되지 않은 Pod는 따로 모입니다. 같은 정보: `kubectl get nodes -o wide`, `kubectl get pods -A -o wide`
+- **논리**: namespace마다 Deployment → ReplicaSet → Pod(ownerReferences)와 Service → Pod(label selector). selector에 맞는 Pod가 없는 Service는 경고로 표시합니다. 같은 정보: `kubectl get deployments,replicasets,pods,services -o wide`
+
+항목을 누르면 `kubectl describe` 를 바로 실행해(읽기 전용) 오른쪽에 명령과 결과를 보여 줍니다. 노드별 Pod(`--field-selector spec.nodeName=…`), selector로 Pod 찾기(`-l app=web`), Service endpoint 명령은 복사 버튼으로 가져갈 수 있습니다.
 
 ## 안전 규칙 (요약)
 
