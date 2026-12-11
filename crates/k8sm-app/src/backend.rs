@@ -38,6 +38,29 @@ pub struct EnvCheck {
     pub output: String,
 }
 
+/// How long building a client and the first namespace list may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Aborts a task when dropped (when the outer watch task is aborted).
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn panic_text(e: tokio::task::JoinError) -> String {
+    if !e.is_panic() {
+        return e.to_string();
+    }
+    let p = e.into_panic();
+    p.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "panic".into())
+}
+
 type Clients = Arc<Mutex<HashMap<String, Client>>>;
 
 pub struct Backend {
@@ -149,17 +172,32 @@ impl Backend {
                         }
                     };
                     let work = async move {
-                        match Self::client(kc, clients, context).await {
-                            Ok(c) => watch::watch(c, kind, namespace, generation, etx).await,
-                            Err(error) => {
-                                let _ = etx.send(Event::ListError { generation, error, forbidden: false }).await;
-                                // A bad client will not get better; count it as failed now.
-                                for _ in 1..k8sm_core::app_state::ERRORS_BEFORE_FAILED {
-                                    let _ = etx
-                                        .send(Event::ListError { generation, error: "연결 실패".into(), forbidden: false })
-                                        .await;
+                        let fail = |error: String| {
+                            let etx = etx.clone();
+                            async move {
+                                // Count it as failed right away: retrying won't help.
+                                for _ in 0..k8sm_core::app_state::ERRORS_BEFORE_FAILED {
+                                    let _ = etx.send(Event::ListError { generation, error: error.clone(), forbidden: false }).await;
                                 }
                             }
+                        };
+                        // Build the client and watch in their own task so a panic
+                        // becomes an error on screen instead of an endless "불러오는 중".
+                        let wtx = etx.clone();
+                        let inner = tokio::spawn(async move {
+                            let client = match tokio::time::timeout(CONNECT_TIMEOUT, Self::client(kc, clients, context)).await {
+                                Ok(r) => r?,
+                                Err(_) => return Err("클러스터 연결 준비가 20초 안에 끝나지 않았습니다".to_string()),
+                            };
+                            watch::watch(client, kind, namespace, generation, wtx).await;
+                            Ok(())
+                        });
+                        let _guard = AbortOnDrop(inner.abort_handle());
+                        match inner.await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => fail(e).await,
+                            Err(e) if e.is_panic() => fail(format!("watch 작업이 비정상 종료했습니다: {}", panic_text(e))).await,
+                            Err(_) => {}
                         }
                     };
                     tokio::join!(forward, work);
@@ -168,12 +206,15 @@ impl Backend {
             Effect::LoadNamespaces { context } => {
                 let (kc, clients, tx) = (self.kubeconfig.clone(), self.clients.clone(), self.tx.clone());
                 self.rt.spawn(async move {
-                    let res = match Self::client(kc, clients, context).await {
-                        Ok(c) => watch::list_namespaces(c).await,
-                        Err(e) => Err(e),
-                    };
-                    if let Ok(ns) = res {
-                        Self::send(&tx, Msg::Core(Event::NamespacesLoaded(ns)));
+                    let job = tokio::spawn(async move {
+                        let c = Self::client(kc, clients, context).await?;
+                        watch::list_namespaces(c).await
+                    });
+                    match tokio::time::timeout(CONNECT_TIMEOUT, job).await {
+                        Ok(Ok(Ok(ns))) => Self::send(&tx, Msg::Core(Event::NamespacesLoaded(ns))),
+                        Ok(Ok(Err(e))) => eprintln!("namespaces: {e}"),
+                        Ok(Err(e)) => eprintln!("namespaces: {}", panic_text(e)),
+                        Err(_) => eprintln!("namespaces: timeout"),
                     }
                 });
             }
@@ -360,5 +401,39 @@ mod tests {
             .collect();
         assert_eq!(forward_port(&argv), Some(8080));
         assert_eq!(forward_port(&["kubectl".into(), "get".into()]), None);
+    }
+
+    /// An unreachable cluster must end in a visible error, never stay loading.
+    #[test]
+    fn unreachable_cluster_reports_list_errors() {
+        for v in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            std::env::remove_var(v);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let kc = dir.path().join("config");
+        std::fs::write(
+            &kc,
+            "apiVersion: v1\nkind: Config\ncurrent-context: kind-dev\nclusters:\n- name: kind-dev\n  cluster: {server: \"https://127.0.0.1:1\"}\ncontexts:\n- name: kind-dev\n  context: {cluster: kind-dev, user: kind-dev}\nusers:\n- name: kind-dev\n  user: {token: abc}\n",
+        )
+        .unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let mut b = Backend::new(tx, RunEnv::default(), Some(kc), dir.path().to_path_buf());
+        b.load_kubeconfig().unwrap();
+        b.perform(Effect::StartWatch {
+            generation: 1,
+            context: "kind-dev".into(),
+            namespace: "default".into(),
+            kind: ResourceKind::Pods,
+        });
+        let mut errors = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while errors < k8sm_core::app_state::ERRORS_BEFORE_FAILED && std::time::Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(Msg::Core(Event::ListError { generation: 1, .. })) => errors += 1,
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+        assert!(errors >= k8sm_core::app_state::ERRORS_BEFORE_FAILED, "only {errors} errors");
     }
 }
